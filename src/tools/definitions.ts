@@ -1306,7 +1306,7 @@ export const toolDefinitions = [
   {
     name: "create_deposit",
     annotations: { title: "Create QuickBooks deposit", ...CREATE },
-    description: "Create a bank deposit. Accepts account/department/entity names (will lookup IDs automatically). Lines represent the sources of the deposit — amounts can be positive (income) or negative (fees, deductions). Each line may name the vendor, customer, or employee it came from via entity_name/entity_type. QuickBooks computes the total from line amounts. Returns deposit details and a link to view in QuickBooks.",
+    description: "Create a bank deposit. Accepts account/department/entity names (will lookup IDs automatically). Lines represent the sources of the deposit — amounts can be positive (income) or negative (fees, deductions). Each line may name the vendor, customer, or employee it came from via entity_name/entity_type. To deposit customer payments sitting in Undeposited Funds, give each such line a linked_txn to its Payment (no account or entity on that line). QuickBooks computes the total from line amounts. Returns deposit details and a link to view in QuickBooks.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1352,6 +1352,18 @@ export const toolDefinitions = [
                 type: "string",
                 enum: ["Vendor", "Customer", "Employee"],
                 description: "Which name list entity_name/entity_id refers to. Defaults to Vendor.",
+              },
+              linked_txn: {
+                type: "array",
+                description: "Existing transactions this line draws from. To clear a customer Payment out of Undeposited Funds, link it here as [{txn_id: \"<Payment Id>\", txn_type: \"Payment\"}] and omit account_name/account_id/entity on the line: QuickBooks takes the account and customer from the Payment. The line amount should equal the payment amount.",
+                items: {
+                  type: "object",
+                  properties: {
+                    txn_id: { type: "string", description: "ID of the linked transaction (e.g., a Payment Id)" },
+                    txn_type: { type: "string", description: "Type of the linked transaction (e.g., 'Payment')" },
+                  },
+                  required: ["txn_id", "txn_type"],
+                },
               },
             },
             required: ["amount"],
@@ -1435,7 +1447,7 @@ export const toolDefinitions = [
               },
               account_name: {
                 type: "string",
-                description: "Source account name/number (auto-resolved to ID)",
+                description: "Source account name/number (auto-resolved to ID). Required unless the line is linked to a Payment via linked_txn.",
               },
               description: {
                 type: "string",
@@ -1454,8 +1466,20 @@ export const toolDefinitions = [
                 enum: ["Vendor", "Customer", "Employee"],
                 description: "Which name list entity_name/entity_id refers to. Defaults to Vendor.",
               },
+              linked_txn: {
+                type: "array",
+                description: "Existing transactions this line draws from. To clear a customer Payment out of Undeposited Funds, link it here as [{txn_id: \"<Payment Id>\", txn_type: \"Payment\"}] and omit account_name/account_id/entity on the line: QuickBooks takes the account and customer from the Payment. The line amount should equal the payment amount.",
+                items: {
+                  type: "object",
+                  properties: {
+                    txn_id: { type: "string", description: "ID of the linked transaction (e.g., a Payment Id)" },
+                    txn_type: { type: "string", description: "Type of the linked transaction (e.g., 'Payment')" },
+                  },
+                  required: ["txn_id", "txn_type"],
+                },
+              },
             },
-            required: ["amount", "account_name"],
+            required: ["amount"],
           },
         },
         draft: {
