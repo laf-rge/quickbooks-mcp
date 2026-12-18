@@ -17,6 +17,19 @@ import type { AccountCache, DepartmentCache } from "../../types/index.js";
 
 // --- Interfaces ---
 
+// A reference to an existing transaction that a deposit line draws from.
+// The canonical use is clearing a Payment out of Undeposited Funds.
+interface LinkedTxnInput {
+  txn_id: string;
+  txn_type: string;  // e.g. "Payment", "SalesReceipt", "JournalEntry"
+}
+
+interface LinkedTxn {
+  TxnId: string;
+  TxnType: string;
+  TxnLineId?: string;
+}
+
 // For create_deposit lines
 interface CreateDepositLineInput {
   amount: number;
@@ -26,6 +39,7 @@ interface CreateDepositLineInput {
   entity_name?: string;
   entity_id?: string;
   entity_type?: string;
+  linked_txn?: LinkedTxnInput[];
 }
 
 // For edit_deposit lines. A line_id preserves whatever Entity the line already
@@ -34,18 +48,20 @@ interface CreateDepositLineInput {
 interface DepositLineInput {
   line_id?: string;  // Include to update existing line (preserves Entity ref)
   amount: number;
-  account_name: string;
+  account_name?: string;  // Required unless the line is linked to a Payment
   description?: string;
   entity_name?: string;
   entity_id?: string;
   entity_type?: string;
+  linked_txn?: LinkedTxnInput[];
 }
 
 interface DepositLine {
   Id?: string;
   Amount: number;
   Description?: string;
-  DetailType: string;
+  DetailType?: string;
+  LinkedTxn?: LinkedTxn[];
   DepositLineDetail?: {
     AccountRef?: { value: string; name?: string };
     Entity?: {
@@ -92,6 +108,65 @@ function resolveDepartmentRef(
 }
 
 
+// --- Linked transactions ---
+
+// Validate and convert linked_txn input to QBO's LinkedTxn shape. Returns
+// undefined when the caller gave none.
+function toLinkedTxn(input: LinkedTxnInput[] | undefined, label: string): LinkedTxn[] | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new Error(`${label}: linked_txn must be a non-empty array of {txn_id, txn_type}`);
+  }
+  return input.map((link, j) => {
+    if (!link || !link.txn_id || !link.txn_type) {
+      throw new Error(`${label}: linked_txn[${j}] needs both txn_id and txn_type`);
+    }
+    return { TxnId: String(link.txn_id), TxnType: String(link.txn_type) };
+  });
+}
+
+// QBO quirk: a deposit line linked to a Payment must carry no DetailType and no
+// DepositLineDetail. QBO derives the account (Undeposited Funds) and the
+// customer from the Payment itself. Sending DetailType forces an AccountRef,
+// and with one present QBO either rejects the line ("Select a bank account") or
+// accepts it while silently dropping the LinkedTxn, which strands the Payment
+// in Undeposited Funds.
+function linksPayment(links: LinkedTxn[] | undefined): boolean {
+  return links?.some(l => l.TxnType.toLowerCase() === "payment") ?? false;
+}
+
+function paymentLinkedLine(
+  amount: number,
+  links: LinkedTxn[],
+  description?: string,
+  id?: string
+): DepositLine {
+  return {
+    ...(id && { Id: id }),
+    Amount: amount,
+    ...(description && { Description: description }),
+    LinkedTxn: links,
+  };
+}
+
+function rejectAccountOrEntityOnPaymentLink(
+  line: { account_name?: string; account_id?: string; entity_name?: string; entity_id?: string },
+  label: string
+): void {
+  if (line.account_name || line.account_id || line.entity_name || line.entity_id) {
+    throw new Error(
+      `${label}: a line linked to a Payment takes its account and customer from the Payment. ` +
+      `Omit account_name/account_id/entity_name/entity_id on this line.`
+    );
+  }
+}
+
+function linkSummary(links: LinkedTxn[] | undefined): string {
+  return links && links.length > 0
+    ? ` (linked: ${links.map(l => `${l.TxnType} #${l.TxnId}`).join(", ")})`
+    : "";
+}
+
 // --- Handlers ---
 
 export async function handleCreateDeposit(
@@ -134,15 +209,29 @@ export async function handleCreateDeposit(
   // Resolve lines. Entity resolution is async (customers are looked up on
   // demand rather than bulk-cached), so this is a loop rather than a map.
   const resolvedLines: Array<{
-    accountRef: { value: string; name: string };
+    accountRef?: { value: string; name: string };
     amountCents: number;
     amount: number;
     description?: string;
     entityRef?: ResolvedEntityRef;
+    linkedTxn?: LinkedTxn[];
   }> = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const label = `Line ${i + 1}`;
+
+    const linkedTxn = toLinkedTxn(line.linked_txn, label);
+    if (linksPayment(linkedTxn)) {
+      rejectAccountOrEntityOnPaymentLink(line, label);
+      const amountCents = validateAmount(line.amount, label);
+      resolvedLines.push({
+        amountCents,
+        amount: toDollars(amountCents),
+        description: line.description,
+        linkedTxn,
+      });
+      continue;
+    }
 
     // Resolve account
     let accountRef: { value: string; name: string };
@@ -172,6 +261,7 @@ export async function handleCreateDeposit(
       amount: toDollars(amountCents),
       description: line.description,
       entityRef: entityRef ?? undefined,
+      linkedTxn,
     });
   }
 
@@ -185,6 +275,9 @@ export async function handleCreateDeposit(
     ...(departmentRef && { DepartmentRef: departmentRef }),
     ...(memo && { PrivateNote: memo }),
     Line: resolvedLines.map(line => {
+      if (!line.accountRef) {
+        return paymentLinkedLine(line.amount, line.linkedTxn!, line.description);
+      }
       const depositLineDetail: Record<string, unknown> = {
         AccountRef: line.accountRef,
       };
@@ -196,6 +289,7 @@ export async function handleCreateDeposit(
         DetailType: "DepositLineDetail",
         ...(line.description && { Description: line.description }),
         DepositLineDetail: depositLineDetail,
+        ...(line.linkedTxn && { LinkedTxn: line.linkedTxn }),
       };
     }),
   };
@@ -213,7 +307,8 @@ export async function handleCreateDeposit(
       ...resolvedLines.map(l => {
         const entityStr = l.entityRef ? ` [${l.entityRef.type}: ${l.entityRef.name}]` : "";
         const descStr = l.description ? ` "${l.description}"` : "";
-        return `  ${l.accountRef.name}: $${l.amount.toFixed(2)}${entityStr}${descStr}`;
+        const acctStr = l.accountRef ? l.accountRef.name : "(from linked Payment)";
+        return `  ${acctStr}: $${l.amount.toFixed(2)}${entityStr}${descStr}${linkSummary(l.linkedTxn)}`;
       }),
       "  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
       `  Total: $${formatDollars(totalCents)}`,
@@ -285,7 +380,10 @@ export async function handleGetDeposit(
         : '';
       const deptStr = detail.ClassRef?.name ? ` [${detail.ClassRef.name}]` : '';
       const descStr = line.Description ? ` "${line.Description}"` : '';
-      lines.push(`  Line ${line.Id}: ${acctName} $${line.Amount.toFixed(2)}${entityStr}${deptStr}${descStr}`);
+      lines.push(`  Line ${line.Id}: ${acctName} $${line.Amount.toFixed(2)}${entityStr}${deptStr}${descStr}${linkSummary(line.LinkedTxn)}`);
+    } else if (line.LinkedTxn && line.LinkedTxn.length > 0) {
+      const descStr = line.Description ? ` "${line.Description}"` : '';
+      lines.push(`  Line ${line.Id}: $${line.Amount.toFixed(2)}${descStr}${linkSummary(line.LinkedTxn)}`);
     }
   }
 
@@ -375,8 +473,28 @@ export async function handleEditDeposit(
 
     for (let i = 0; i < newLines.length; i++) {
       const input = newLines[i];
-      const amountCents = validateAmount(input.amount, `Line ${i + 1}`);
+      const label = `Line ${i + 1}`;
+      const amountCents = validateAmount(input.amount, label);
       lineCents.push(amountCents);
+
+      // A Payment-linked line (new links, or an existing line that already has
+      // them) is written in the bare shape QBO requires. See linksPayment().
+      const inputLinks = toLinkedTxn(input.linked_txn, label);
+      const existingForLinks = input.line_id ? currentLinesById.get(input.line_id) : undefined;
+      if (input.line_id && !existingForLinks) {
+        throw new Error(`Line ID ${input.line_id} not found in deposit`);
+      }
+      const effectiveLinks = inputLinks ?? existingForLinks?.LinkedTxn;
+      if (linksPayment(effectiveLinks)) {
+        rejectAccountOrEntityOnPaymentLink(input, label);
+        const description = input.description !== undefined ? input.description : existingForLinks?.Description;
+        finalLines.push(paymentLinkedLine(toDollars(amountCents), effectiveLinks!, description, input.line_id));
+        continue;
+      }
+      if (!input.account_name) {
+        throw new Error(`${label}: account_name is required unless the line is linked to a Payment`);
+      }
+      const accountName = input.account_name;
 
       let line: DepositLine;
 
@@ -393,7 +511,7 @@ export async function handleEditDeposit(
         line.Amount = toDollars(amountCents);
         line.DepositLineDetail = {
           ...line.DepositLineDetail,
-          AccountRef: accountRefFor(acctCache!, input.account_name),
+          AccountRef: accountRefFor(acctCache!, accountName),
         };
       } else {
         // Create new line
@@ -401,9 +519,12 @@ export async function handleEditDeposit(
           Amount: toDollars(amountCents),
           DetailType: 'DepositLineDetail',
           DepositLineDetail: {
-            AccountRef: accountRefFor(acctCache!, input.account_name),
+            AccountRef: accountRefFor(acctCache!, accountName),
           },
         };
+      }
+      if (inputLinks) {
+        line.LinkedTxn = inputLinks;
       }
 
       if (input.description !== undefined) {
@@ -481,7 +602,11 @@ export async function handleEditDeposit(
             : '';
           const deptStr = detail.ClassRef?.name ? ` [${detail.ClassRef.name}]` : '';
           const descStr = line.Description ? ` "${line.Description}"` : '';
-          previewLines.push(`  ${acctName}: $${line.Amount.toFixed(2)}${entityStr}${deptStr}${descStr}`);
+          previewLines.push(`  ${acctName}: $${line.Amount.toFixed(2)}${entityStr}${deptStr}${descStr}${linkSummary(line.LinkedTxn)}`);
+          lineTotal += line.Amount;
+        } else if (line.LinkedTxn) {
+          const descStr = line.Description ? ` "${line.Description}"` : '';
+          previewLines.push(`  (from linked Payment): $${line.Amount.toFixed(2)}${descStr}${linkSummary(line.LinkedTxn)}`);
           lineTotal += line.Amount;
         }
       }
